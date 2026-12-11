@@ -17,7 +17,7 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_inquiry TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
 
--- 要求ごとに切り替える DB 側の役割（ログインはできない。lab_app は SET ROLE で切り替えるだけ）
+-- 要求ごとに切り替える DB 側の役割（ログインはできない。lab_app は SET ROLE で明示的に切り替えて使う）
 CREATE ROLE lab_guest NOLOGIN;
 CREATE ROLE lab_member NOLOGIN;
 CREATE ROLE lab_staff NOLOGIN;
@@ -84,7 +84,7 @@ INSERT INTO role_permissions (role_name, permission) VALUES
     ('auditor', 'notice.read'),
     ('auditor', 'permission_review.read');
 
--- 層4：個人情報の取得の記録（許可・拒否の両方。個人情報の値は入れない）
+-- 層4：個人情報の取得の記録（許可・拒否の両方。個人情報の値は入れず、内部管理用IDは鍵付きハッシュの仮名で残す）
 CREATE TABLE access_logs (
     log_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -101,7 +101,9 @@ GRANT USAGE ON SCHEMA public TO lab_guest, lab_member, lab_staff, lab_auditor;
 GRANT SELECT ON public_notices TO lab_guest, lab_member, lab_staff, lab_auditor;
 GRANT SELECT ON applicant_profiles TO lab_member, lab_staff;
 
--- lab_app 自身に必要なのは、認証の照合・権限表の読み取り・記録の追記だけ
+-- lab_app 自身に直接付けるのは、認証の照合・権限表の読み取り・記録の追記だけ
+-- （注意：lab_app は SET ROLE で lab_member・lab_staff などに切り替えられるので、切り替え先の権限は使える。
+--   NOINHERIT が止めるのは、切り替えずに暗黙で権限を引き継ぐことだけ）
 GRANT SELECT (account_id, role_name, token_sha256) ON lab_accounts TO lab_app;
 GRANT SELECT ON role_permissions TO lab_app;
 GRANT INSERT ON access_logs TO lab_app;

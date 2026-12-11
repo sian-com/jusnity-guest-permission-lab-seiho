@@ -21,6 +21,8 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_inquiry
+      # 記録の内部管理用IDを仮名にする鍵（教材用の固定値）
+      ACCESS_LOG_REF_KEY: demo_log_ref_key_change_me
     depends_on:
       db:
         condition: service_healthy

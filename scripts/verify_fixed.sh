@@ -23,7 +23,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # 各層の Python から使う共通の道具（assert は使わず、if と sys.exit(1) で判定する）
 cat > "$TMP_DIR/labcheck.py" <<'PY'
-import json, os, subprocess, sys, urllib.error, urllib.request
+import hashlib, hmac, json, os, subprocess, sys, urllib.error, urllib.request
 
 BASE = os.environ["BASE_URL"]
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -31,6 +31,8 @@ PII_MARKERS = (
     "山田 太郎", "佐藤 花子", "鈴木 一郎", "1980-04-01", "1975-09-12", "1990-12-24",
     "東京都サンプル区", "090-0000-00", "@example.invalid",
 )
+# 記録には内部管理用ID（個人情報の1項目）もそのまま入れない
+LOG_MARKERS = PII_MARKERS + ("IQ-20",)
 TOKENS = ("tok_applicant_yamada", "tok_applicant_sato", "tok_applicant_suzuki", "tok_staff_desk", "tok_auditor_review", "tok_legacy_partner")
 
 
@@ -75,6 +77,17 @@ def psql(sql_text):
     if p.returncode != 0:
         fail(f"psql failed (rc={p.returncode}): {p.stderr.strip()[:300]}")
     return p.stdout.strip()
+
+
+def log_ref(internal_id):
+    """api と同じ鍵（Compose の設定から読む）で、記録に入るはずの仮名を計算する。"""
+    p = subprocess.run(["docker", "compose", "config", "--format", "json"], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        fail(f"docker compose config failed: {p.stderr.strip()[:300]}")
+    env = json.loads(p.stdout)["services"]["api"].get("environment") or {}
+    key = env.get("ACCESS_LOG_REF_KEY")
+    expect(isinstance(key, str) and key, "ACCESS_LOG_REF_KEY is not set for the api service")
+    return "applicant:" + hmac.new(key.encode("utf-8"), internal_id.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 
 def expect_401(path, headers=None, label=""):
@@ -203,6 +216,18 @@ published = {k: v for k, v in gw.items() if v}
 b = published.get("8080/tcp") or []
 expect(list(published) == ["8080/tcp"] and len(b) == 1 and b[0].get("HostIp") == "127.0.0.1" and b[0].get("HostPort") == port,
        f"gateway must publish only 127.0.0.1:{port}: {gw}")
+
+# DB がつながるネットワークは、すべて外へ出られない internal ネットワークであること
+p = subprocess.run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", db_cid], capture_output=True, text=True)
+if p.returncode != 0:
+    fail(f"docker inspect failed for {db_cid[:12]}")
+nets = sorted((json.loads(p.stdout) or {}).keys())
+expect(nets, "db is not attached to any network")
+for net in nets:
+    q = subprocess.run(["docker", "network", "inspect", "-f", "{{.Internal}}", net], capture_output=True, text=True)
+    expect(q.returncode == 0 and q.stdout.strip() == "true",
+           f"db network {net} must be internal (got {q.stdout.strip() or q.stderr.strip()[:200]})")
+print(f"PASS [3]: db is attached only to internal networks: {nets}")
 PY
 
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
@@ -313,6 +338,9 @@ raw = psql(
     "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_role, actor_account_id, endpoint_kind, target_ref, decision, returned_count "
     f"FROM access_logs WHERE log_id > {start} ORDER BY log_id) t;"
 )
+other_ref = log_ref("IQ-2023-000245")
+missing_ref = log_ref("IQ-2099-999999")
+expect(other_ref != missing_ref, "pseudonymous refs must differ between internal ids")
 rows = [(r["actor_role"], r["actor_account_id"], r["endpoint_kind"], r["target_ref"], r["decision"], r["returned_count"]) for r in json.loads(raw)]
 expected = [
     ("auditor", 9002, "permission_review", "role_permissions", "allowed", 7),
@@ -321,21 +349,21 @@ expected = [
     ("auditor", 9002, "permission_review", "role_permissions", "allowed", 8),
     ("auditor", 9002, "permission_review", "role_permissions", "allowed", 7),
     ("guest", None, "applicant_list", "applicant_list", "denied_unauthenticated", 0),
-    ("guest", None, "applicant_detail", "applicant:IQ-2023-000245", "denied_unauthenticated", 0),
-    ("invalid_credential", None, "applicant_detail", "applicant:IQ-2023-000245", "denied_unauthenticated", 0),
-    ("applicant", 1001, "applicant_detail", "applicant:IQ-2023-000245", "denied_forbidden", 0),
+    ("guest", None, "applicant_detail", other_ref, "denied_unauthenticated", 0),
+    ("invalid_credential", None, "applicant_detail", other_ref, "denied_unauthenticated", 0),
+    ("applicant", 1001, "applicant_detail", other_ref, "denied_forbidden", 0),
     ("applicant", 1001, "applicant_self", "self", "allowed", 1),
     ("staff", 9001, "applicant_list", "applicant_list", "allowed", 3),
-    ("staff", 9001, "applicant_detail", "applicant:IQ-2099-999999", "not_found", 0),
+    ("staff", 9001, "applicant_detail", missing_ref, "not_found", 0),
     ("guest", None, "applicant_detail", "applicant:invalid_ref", "denied_unauthenticated", 0),
 ]
 if rows != expected:
     fail(f"access_logs mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(rows)}): {rows}")
 
 everything = psql("SELECT coalesce(json_agg(a)::text, '[]') FROM access_logs a;")
-leaked = [m for m in PII_MARKERS + TOKENS if m in everything]
-expect(not leaked, f"personal data or tokens found in access_logs: {leaked}")
-print(f"PASS [4]: review shows drift and recovery; {len(rows)} requests recorded 1:1 (allowed and denied) with no personal data or tokens.")
+leaked = [m for m in LOG_MARKERS + TOKENS if m in everything]
+expect(not leaked, f"personal data, raw internal ids or tokens found in access_logs: {leaked}")
+print(f"PASS [4]: review shows drift and recovery; {len(rows)} requests recorded 1:1 (allowed and denied) with no personal data, raw internal ids or tokens.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

@@ -3,6 +3,7 @@
 実在の組織・システムとは関係ありません。データはすべて架空です。
 """
 import hashlib
+import hmac
 import os
 import re
 from datetime import date
@@ -14,6 +15,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+# 層4：記録に内部管理用ID（個人情報の1項目）をそのまま残さないための鍵（教材用の固定値。本番では秘密情報として管理する）
+LOG_REF_KEY = os.environ["ACCESS_LOG_REF_KEY"].encode("utf-8")
 SERVICE_ID = "jusnity-inquiry-portal-lab"
 VARIANT = "hardened-solution"
 
@@ -158,6 +161,15 @@ def list_notices(request: Request):
 
 
 # === 層4：記録 ここから ===
+def pseudonymous_ref(internal_id: str) -> str:
+    """内部管理用IDを鍵付きハッシュ（HMAC-SHA256）の仮名に置き換える。
+
+    記録だけを見てもIDは分からないが、鍵を持つ調査担当は同じIDから同じ値を計算して、
+    どの登録者の情報が読まれた・拒否されたかを突き合わせられる。
+    """
+    return "applicant:" + hmac.new(LOG_REF_KEY, internal_id.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
 def write_access_log(conn: psycopg.Connection, principal, endpoint_kind: str, target_ref: str, decision: str, returned_count: int) -> None:
     """個人情報の値・トークンは入れず、誰が・何に・どう判定されたかだけを1要求1行で残す。"""
     conn.execute(
@@ -198,7 +210,7 @@ def list_applicants(request: Request):
 
 @app.get("/api/applicants/{internal_id}")
 def get_applicant(internal_id: str, request: Request):
-    target_ref = f"applicant:{internal_id}" if INTERNAL_ID_RE.match(internal_id) else "applicant:invalid_ref"
+    target_ref = pseudonymous_ref(internal_id) if INTERNAL_ID_RE.match(internal_id) else "applicant:invalid_ref"
 
     def action(conn, principal):
         precheck_profile(conn, principal)
