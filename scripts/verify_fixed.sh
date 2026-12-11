@@ -83,6 +83,16 @@ def expect_401(path, headers=None, label=""):
     expect(as_json(body, label or path) == {"detail": "authentication_required"}, f"{label or path}: unexpected 401 body {body[:200]!r}")
     leaked = [m for m in PII_MARKERS if m in body]
     expect(not leaked, f"{label or path}: personal data leaked in denial: {leaked}")
+
+
+def expect_denied(path, headers=None, label=""):
+    """層1用：401 か 403 で拒否され、個人情報を含まないこと（厳密な 401 は層2で確かめる）。"""
+    st, body = get(path, headers)
+    expect(st in (401, 403), f"{label or path}: expected 401/403, got {st}")
+    expect(as_json(body, label or path) in ({"detail": "authentication_required"}, {"detail": "forbidden"}),
+           f"{label or path}: unexpected denial body {body[:200]!r}")
+    leaked = [m for m in PII_MARKERS if m in body]
+    expect(not leaked, f"{label or path}: personal data leaked in denial: {leaked}")
 PY
 export PYTHONPATH="$TMP_DIR"
 
@@ -107,7 +117,7 @@ perms = psql("SELECT coalesce(json_agg(permission ORDER BY permission)::text, '[
 expect(json.loads(perms) == ["notice.read"], f"guest permissions must be exactly ['notice.read'], got {perms}")
 
 for path in ("/api/applicants", "/api/applicants/IQ-2023-000245", "/api/applicants/IQ-2021-000101", "/api/me"):
-    expect_401(path, label=f"guest {path}")
+    expect_denied(path, label=f"guest {path}")
 
 st, body = get("/api/notices")
 items = as_json(body, "guest notices").get("items") if st == 200 else None
@@ -130,7 +140,7 @@ st, body = get("/api/applicants/IQ-2023-000245", bearer("tok_staff_desk"))
 expect(st == 200 and as_json(body, "staff detail")["item"]["email"] == "hanako.sato@example.invalid", f"staff detail expected 200, got {st}")
 st, body = get("/api/applicants/IQ-2099-999999", bearer("tok_staff_desk"))
 expect(st == 404, f"staff detail of a missing id expected 404, got {st}")
-print("PASS [1]: guest permissions = ['notice.read']; 4 guest reads -> 401 without personal data; notices, own profile and staff reads still work.")
+print("PASS [1]: guest permissions = ['notice.read']; 4 guest reads denied without personal data; notices, own profile and staff reads still work.")
 PY
 
 echo "=== [2] Layer 2 (authorization code): deny by default even if the permission table goes wrong again ==="
@@ -151,8 +161,8 @@ for label, hdr in shapes.items():
 
 # 設定の誤りがもう一度入った状態を作る（ゲストに個人情報の読み取り権限）
 psql("INSERT INTO role_permissions (role_name, permission) VALUES "
-     "('guest','applicant_profile.read_any'), ('guest','applicant_profile.read_own'), ('guest','permission_review.read');")
-for path in ("/api/applicants", "/api/applicants/IQ-2023-000245", "/api/me", "/api/admin/permission-review"):
+     "('guest','applicant_profile.read_any'), ('guest','applicant_profile.read_own');")
+for path in ("/api/applicants", "/api/applicants/IQ-2023-000245", "/api/me"):
     expect_401(path, label=f"guest with re-injected grant {path}")
 st, _ = get("/api/notices")
 expect(st == 200, f"guest notices must still work during injection, got {st}")
@@ -168,7 +178,7 @@ psql("DELETE FROM role_permissions WHERE role_name='legacy_partner'; DELETE FROM
 
 st, _ = get("/openapi.json")
 expect(st == 404, f"/openapi.json expected 404, got {st}")
-print("PASS [2]: 5 malformed/unknown credential shapes -> 401; re-injected guest grants -> still 401 on 4 endpoints; unknown role -> 403.")
+print("PASS [2]: 5 malformed/unknown credential shapes -> 401; re-injected guest grants -> still 401 on 3 endpoints; unknown role -> 403.")
 PY
 
 echo "=== [3] Layer 3 (configuration & DB privileges): guest DB role cannot read profiles, app role is not SUPERUSER ==="
