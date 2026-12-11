@@ -1,10 +1,23 @@
--- 教材用の架空データベース初期化スクリプト（main：初期構築のときの設定のまま）
+-- 教材用の架空データベース初期化スクリプト（solution：権限の誤付与を外し、最小権限にした設定）
 -- 実在の組織・人物・システムとは関係ありません。すべて架空データです。
 
--- アプリの接続ロール。初期構築の都合で広い権限のまま運用している
-CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' SUPERUSER;
+-- 層3：アプリの接続ロールは SUPERUSER にせず、DB 側の役割の権限も引き継がない（NOINHERIT）
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
 
--- 要求ごとに切り替える DB 側の役割（ログインはできない）
+REVOKE ALL ON DATABASE lab_inquiry FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_inquiry TO lab_app;
+GRANT USAGE ON SCHEMA public TO lab_app;
+
+-- 要求ごとに切り替える DB 側の役割（ログインはできない。lab_app は SET ROLE で切り替えるだけ）
 CREATE ROLE lab_guest NOLOGIN;
 CREATE ROLE lab_member NOLOGIN;
 CREATE ROLE lab_staff NOLOGIN;
@@ -62,8 +75,8 @@ CREATE TABLE role_permissions (
 );
 
 INSERT INTO role_permissions (role_name, permission) VALUES
+    -- 層1：guest に残すのは公開のお知らせの閲覧だけ（個人情報の読み取り権限を外した）
     ('guest', 'notice.read'),
-    ('guest', 'applicant_profile.read_any'),
     ('applicant', 'notice.read'),
     ('applicant', 'applicant_profile.read_own'),
     ('staff', 'notice.read'),
@@ -71,19 +84,25 @@ INSERT INTO role_permissions (role_name, permission) VALUES
     ('auditor', 'notice.read'),
     ('auditor', 'permission_review.read');
 
--- 個人情報の取得の記録用（main のアプリは何も書き込まない）
+-- 層4：個人情報の取得の記録（許可・拒否の両方。個人情報の値は入れない）
 CREATE TABLE access_logs (
     log_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    actor_role TEXT NOT NULL,
+    actor_role TEXT NOT NULL CHECK (char_length(actor_role) BETWEEN 1 AND 32),
     actor_account_id INTEGER,
-    endpoint_kind TEXT NOT NULL,
-    target_ref TEXT NOT NULL,
-    decision TEXT NOT NULL,
+    endpoint_kind TEXT NOT NULL CHECK (endpoint_kind IN ('applicant_list', 'applicant_detail', 'applicant_self', 'permission_review')),
+    target_ref TEXT NOT NULL CHECK (char_length(target_ref) BETWEEN 1 AND 64),
+    decision TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_forbidden', 'not_found')),
     returned_count INTEGER NOT NULL DEFAULT 0
 );
 
--- DB 側の役割への付与（初期構築の設定）
+-- 層3：DB 側の役割への付与（lab_guest は公開のお知らせだけ）
 GRANT USAGE ON SCHEMA public TO lab_guest, lab_member, lab_staff, lab_auditor;
 GRANT SELECT ON public_notices TO lab_guest, lab_member, lab_staff, lab_auditor;
-GRANT SELECT ON applicant_profiles TO lab_guest, lab_member, lab_staff;
+GRANT SELECT ON applicant_profiles TO lab_member, lab_staff;
+
+-- lab_app 自身に必要なのは、認証の照合・権限表の読み取り・記録の追記だけ
+GRANT SELECT (account_id, role_name, token_sha256) ON lab_accounts TO lab_app;
+GRANT SELECT ON role_permissions TO lab_app;
+GRANT INSERT ON access_logs TO lab_app;
+GRANT USAGE ON SEQUENCE access_logs_log_id_seq TO lab_app;

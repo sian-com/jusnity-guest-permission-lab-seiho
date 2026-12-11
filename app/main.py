@@ -1,9 +1,10 @@
-"""教材用の架空「照会申請ポータル」（main：脆弱性のある構成）。
+"""教材用の架空「照会申請ポータル」（solution：多層修正済みの構成）。
 
 実在の組織・システムとは関係ありません。データはすべて架空です。
 """
 import hashlib
 import os
+import re
 from datetime import date
 
 import psycopg
@@ -14,9 +15,9 @@ from fastapi.responses import JSONResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-inquiry-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
-app = FastAPI(title="Lab Inquiry Portal")
+app = FastAPI(title="Lab Inquiry Portal", docs_url=None, redoc_url=None, openapi_url=None)
 
 # アプリの役割 → 要求ごとに切り替える DB 側の役割
 ROLE_TO_DB_ROLE = {
@@ -26,6 +27,12 @@ ROLE_TO_DB_ROLE = {
     "auditor": "lab_auditor",
 }
 PROFILE_COLUMNS = "internal_id, full_name, birth_date, address, phone, email, registered_at"
+
+# 未ログインの要求に許す権限（公開のお知らせの閲覧だけ）。表の中身に関係なく、これ以外は既定で拒否する
+PUBLIC_PERMISSIONS = frozenset({"notice.read"})
+BEARER_RE = re.compile(r"^bearer ([A-Za-z0-9_\-]{1,128})$", re.IGNORECASE)
+INTERNAL_ID_RE = re.compile(r"^IQ-[0-9]{4}-[0-9]{6}$")
+DECISION_BY_STATUS = {401: "denied_unauthenticated", 403: "denied_forbidden", 404: "not_found"}
 
 
 class Denied(Exception):
@@ -70,37 +77,54 @@ def to_profile(row: dict) -> dict:
 
 # === 認証・認可の判定 ここから ===
 def resolve_principal(conn: psycopg.Connection, request: Request) -> dict:
-    auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer "):
-        row = conn.execute(
-            "SELECT account_id, role_name FROM lab_accounts WHERE token_sha256 = %s",
-            (sha256_hex(auth[7:].strip()),),
-        ).fetchone()
-        if row:
-            return {"account_id": row["account_id"], "role": row["role_name"], "authenticated": True}
-    # トークンが無い・一致しない要求はゲスト（ログインしていない利用者）として扱う
-    return {"account_id": None, "role": "guest", "authenticated": False}
+    auth = request.headers.get("authorization")
+    if auth is None:
+        return {"account_id": None, "role": "guest", "authenticated": False}
+    # 層2：形の崩れた・一致しないトークンをゲスト扱いにしない
+    m = BEARER_RE.match(auth.strip())
+    if not m:
+        raise Denied(401, "authentication_required")
+    row = conn.execute(
+        "SELECT account_id, role_name FROM lab_accounts WHERE token_sha256 = %s",
+        (sha256_hex(m.group(1)),),
+    ).fetchone()
+    if not row:
+        raise Denied(401, "authentication_required")
+    return {"account_id": row["account_id"], "role": row["role_name"], "authenticated": True}
 
 
 def effective_permissions(conn: psycopg.Connection, principal: dict) -> set[str]:
+    # 層2：コードが知らない役割には何も許さない（既定拒否）
+    if principal["role"] not in ROLE_TO_DB_ROLE:
+        return set()
     rows = conn.execute(
         "SELECT permission FROM role_permissions WHERE role_name = %s", (principal["role"],)
     ).fetchall()
-    return {r["permission"] for r in rows}
+    perms = {r["permission"] for r in rows}
+    if not principal["authenticated"]:
+        # 層2：権限表に誤りが入っても、未ログインには公開の権限しか効かせない
+        perms &= PUBLIC_PERMISSIONS
+    return perms
 
 
 def authorize(conn: psycopg.Connection, principal: dict, permission: str) -> None:
+    if permission not in PUBLIC_PERMISSIONS and not principal["authenticated"]:
+        raise Denied(401, "authentication_required")
     if permission not in effective_permissions(conn, principal):
         raise Denied(403, "forbidden")
 
 
 def precheck_profile(conn: psycopg.Connection, principal: dict) -> None:
+    if not principal["authenticated"]:
+        raise Denied(401, "authentication_required")
     perms = effective_permissions(conn, principal)
     if not perms & {"applicant_profile.read_any", "applicant_profile.read_own"}:
         raise Denied(403, "forbidden")
 
 
 def authorize_profile(conn: psycopg.Connection, principal: dict, owner_account_id) -> None:
+    if not principal["authenticated"]:
+        raise Denied(401, "authentication_required")
     perms = effective_permissions(conn, principal)
     if "applicant_profile.read_any" in perms:
         return
@@ -110,7 +134,10 @@ def authorize_profile(conn: psycopg.Connection, principal: dict, owner_account_i
 
 
 def db_role_for(principal: dict) -> str:
-    return ROLE_TO_DB_ROLE.get(principal["role"], "lab_guest")
+    db_role = ROLE_TO_DB_ROLE.get(principal["role"])
+    if db_role is None:
+        raise Denied(403, "forbidden")
+    return db_role
 # === 認証・認可の判定 ここまで ===
 
 
@@ -130,40 +157,95 @@ def list_notices(request: Request):
     return {"items": rows}
 
 
+# === 層4：記録 ここから ===
+def write_access_log(conn: psycopg.Connection, principal, endpoint_kind: str, target_ref: str, decision: str, returned_count: int) -> None:
+    """個人情報の値・トークンは入れず、誰が・何に・どう判定されたかだけを1要求1行で残す。"""
+    conn.execute(
+        "INSERT INTO access_logs (actor_role, actor_account_id, endpoint_kind, target_ref, decision, returned_count)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (
+            principal["role"] if principal else "invalid_credential",
+            principal["account_id"] if principal else None,
+            endpoint_kind, target_ref, decision, returned_count,
+        ),
+    )
+# === 層4：記録 ここまで ===
+
+
+def handle_logged(request: Request, endpoint_kind: str, target_ref: str, action):
+    with connect() as conn:
+        principal = None
+        try:
+            principal = resolve_principal(conn, request)
+            body, count = action(conn, principal)
+        except Denied as exc:
+            write_access_log(conn, principal, endpoint_kind, target_ref, DECISION_BY_STATUS.get(exc.status, "denied_forbidden"), 0)
+            raise
+        write_access_log(conn, principal, endpoint_kind, target_ref, "allowed", count)
+        return body
+
+
 @app.get("/api/applicants")
 def list_applicants(request: Request):
-    with connect() as conn:
-        principal = resolve_principal(conn, request)
+    def action(conn, principal):
         authorize(conn, principal, "applicant_profile.read_any")
         rows = query_as(conn, db_role_for(principal), f"SELECT {PROFILE_COLUMNS} FROM applicant_profiles ORDER BY internal_id")
-    items = [to_profile(r) for r in rows]
-    return {"count": len(items), "items": items}
+        items = [to_profile(r) for r in rows]
+        return {"count": len(items), "items": items}, len(items)
+
+    return handle_logged(request, "applicant_list", "applicant_list", action)
 
 
 @app.get("/api/applicants/{internal_id}")
 def get_applicant(internal_id: str, request: Request):
-    with connect() as conn:
-        principal = resolve_principal(conn, request)
+    target_ref = f"applicant:{internal_id}" if INTERNAL_ID_RE.match(internal_id) else "applicant:invalid_ref"
+
+    def action(conn, principal):
         precheck_profile(conn, principal)
         rows = query_as(
             conn, db_role_for(principal),
             f"SELECT account_id, {PROFILE_COLUMNS} FROM applicant_profiles WHERE internal_id = %s", (internal_id,),
         )
         authorize_profile(conn, principal, rows[0]["account_id"] if rows else None)
-    if not rows:
-        raise Denied(404, "not_found")
-    return {"item": to_profile(rows[0])}
+        if not rows:
+            raise Denied(404, "not_found")
+        return {"item": to_profile(rows[0])}, 1
+
+    return handle_logged(request, "applicant_detail", target_ref, action)
 
 
 @app.get("/api/me")
 def get_me(request: Request):
-    with connect() as conn:
-        principal = resolve_principal(conn, request)
+    def action(conn, principal):
         authorize(conn, principal, "applicant_profile.read_own")
         rows = query_as(
             conn, db_role_for(principal),
             f"SELECT {PROFILE_COLUMNS} FROM applicant_profiles WHERE account_id = %s", (principal["account_id"],),
         )
-    if not rows:
-        raise Denied(404, "not_found")
-    return {"item": to_profile(rows[0])}
+        if not rows:
+            raise Denied(404, "not_found")
+        return {"item": to_profile(rows[0])}, 1
+
+    return handle_logged(request, "applicant_self", "self", action)
+
+
+# 層4：役割ごとの権限一覧を出し、ゲストに公開以外の権限・コードが知らない役割があれば違反として示す
+@app.get("/api/admin/permission-review")
+def permission_review(request: Request):
+    def action(conn, principal):
+        authorize(conn, principal, "permission_review.read")
+        rows = conn.execute("SELECT role_name, permission FROM role_permissions ORDER BY role_name, permission").fetchall()
+        roles: dict[str, list[str]] = {}
+        for r in rows:
+            roles.setdefault(r["role_name"], []).append(r["permission"])
+        violations = []
+        for role, perms in roles.items():
+            for perm in perms:
+                if role not in ROLE_TO_DB_ROLE:
+                    violations.append({"role": role, "permission": perm, "reason": "unknown_role"})
+                elif role == "guest" and perm not in PUBLIC_PERMISSIONS:
+                    violations.append({"role": role, "permission": perm, "reason": "guest_non_public_permission"})
+        body = {"roles": roles, "public_permissions": sorted(PUBLIC_PERMISSIONS), "violations": violations}
+        return body, len(rows)
+
+    return handle_logged(request, "permission_review", "role_permissions", action)
