@@ -16,13 +16,13 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # GET して「状態コード」を返し、本文を $TMP_DIR/<name>.json に置く
 http_get() {
   local name="$1" path="$2"; shift 2
-  curl -s -m 5 -o "$TMP_DIR/${name}.json" -w '%{http_code}' "$@" "${BASE_URL}${path}" || echo "000"
+  curl --noproxy '*' -s -m 5 -o "$TMP_DIR/${name}.json" -w '%{http_code}' "$@" "${BASE_URL}${path}" || echo "000"
 }
 
 echo "=== [0] Waiting for ${SERVICE_ID} on ${BASE_URL}/ready ==="
 ready_ok=0
 for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
+  resp="$(curl --noproxy '*' -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
   if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-inquiry-portal-lab" and d.get("notices_seeded")==2 else 1)' 2>/dev/null; then
     ready_ok=1
     break
